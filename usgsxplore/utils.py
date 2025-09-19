@@ -8,7 +8,6 @@ Author: Luc Godin
 import gzip
 import os
 import signal
-import subprocess
 import sys
 import tarfile
 import threading
@@ -17,15 +16,160 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from shutil import copyfileobj
 from urllib.parse import urlparse
+from dateutil import parser
+from datetime import datetime
 
 import folium
 import geopandas as gpd
 import pandas as pd
 import requests
 from shapely import MultiPolygon, Point, Polygon
+from shapely.geometry import shape
 from tqdm import tqdm
 
 from usgsxplore.errors import DownloadOptionsError
+
+
+
+def _title_to_snake(src_string):
+    """Convert title string to snake_case."""
+    return src_string.lower().replace(" ", "_").replace("/", "-")
+
+
+def _camel_to_snake(src_string):
+    """Convert camelCase string to snake_case."""
+    dst_string = [src_string[0].lower()]
+    for c in src_string[1:]:
+        if c in ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            dst_string.append("_")
+            dst_string.append(c.lower())
+        else:
+            dst_string.append(c)
+    return "".join(dst_string)
+
+def _to_num(value):
+    """Convert value to int or float if possible."""
+    if not isinstance(value, str):
+        return value
+
+    value = value.strip()
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            return float(value)
+        except ValueError:
+            return value
+
+
+def _to_date(value):
+    """Convert value to datetime if possible, without dateutil."""
+    if not isinstance(value, str):
+        return value
+
+    # List of possible datetime formats
+    formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y-%j:%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+    ]
+
+    for fmt in formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+
+    try:
+        nofrag, frag = value.split(".")
+        dtime = datetime.strptime(nofrag, "%Y:%j:%H:%M:%S")
+        return dtime.replace(microsecond=int(frag[:6]))
+    except (ValueError, IndexError):
+        return value
+
+
+
+def _parse_value(value):
+    """Try to convert value to numeric or date."""
+    result = value
+    if isinstance(result, str):
+        result = result.strip()
+        result = _to_num(result)
+        result = _to_date(result)
+    return result
+
+
+def _parse_browse_metadata(browse_data: list):
+    """Parse browse metadata."""
+    result = {}
+    for product in browse_data:
+        name = _title_to_snake(product["browseName"])
+        result[name] = {
+            _camel_to_snake(field): value for field, value in product.items()
+        }
+    return result
+
+
+def _parse_metadata_field(metadata: list):
+    """Parse metadata fields."""
+    result = {}
+    for meta in metadata:
+        name = _title_to_snake(meta["fieldName"])
+        name = name.replace("identifier", "id")
+
+        if name == "date_acquired":
+            name = "acquisition_date"
+
+        name = name.replace("_l1", "").replace("_l2", "")
+
+        # Skip coordinate fields
+        dict_link = meta.get("dictionaryLink", "")
+        if "coordinates_degrees" in dict_link:
+            continue
+
+        if name == "entity_id":
+            name = "sentinel_entity_id"
+
+        value = (
+            str(meta.get("value", "")).strip()
+            if name.endswith("_id")
+            else _parse_value(meta.get("value"))
+        )
+        result[name] = value
+
+    return result
+
+
+def parse_metadata(response, parse_browse_field=False):
+    """Parse the full response returned by the API when requesting metadata."""
+    metadata = {}
+    for key, value in response.items():
+        name = _camel_to_snake(key)
+        if key == "browse":
+            if parse_browse_field:
+                metadata[name] = _parse_browse_metadata(value)
+            else:
+                continue
+        elif key == "spatialCoverage":
+            metadata[name] = shape(value)
+        elif key == "spatialBounds":
+            metadata[name] = shape(value).bounds
+        elif key == "temporalCoverage":
+            start, end = value["endDate"], value["startDate"]
+            metadata[name] = [_to_date(start), _to_date(end)]
+        elif key == "metadata":
+            metadata.update(_parse_metadata_field(value))
+        else:
+            # Do not parse numeric IDs. Keep them as strings.
+            if name.endswith("_id"):
+                metadata[name] = str(value).strip()
+            else:
+                metadata[name] = _parse_value(value)
+    if "acquisition_date" not in metadata:
+        metadata["acquisition_date"] = metadata["temporal_coverage"][0]
+    return metadata
 
 
 def convert_response_to_gdf(scenes_metadata: list[dict]) -> None:
@@ -315,7 +459,7 @@ def convert_response_to_df(scenes_metadata: list[dict]) -> pd.DataFrame:
 
 def process_download_options(
     download_options: list[dict], product_number: int | None = None
-) -> list[dict] | None:
+) -> tuple[list[dict] | None, int]:
     """
     Filters and selects download options based on availability and product selection.
 
@@ -323,21 +467,36 @@ def process_download_options(
         download_options (list[dict]): A list of download option dictionaries,
             each containing at least 'available', 'entityId', 'productCode', and 'productName' keys.
         product_number (int | None, optional): Index of the product to select if multiple are found.
-            If None and multiple products are found, an exception is raised.
+            If None and multiple products are found, returns None with total count.
 
     Returns:
-        list[dict]: A list of download options matching the selected product code.
+        tuple: (list[dict] | None, int) - Download options and total available product count.
+               Returns (None, count) if product_number is None and multiple products exist.
+               Returns (options, count) if successful selection.
 
     Raises:
-        DownloadOptionsError: If no available products are found, multiple options require a choice,
-                              or the given product_number is invalid.
+        DownloadOptionsError: If no available products are found or invalid product_number.
     """
 
     # Filter only the available options
-    available_options = [opt for opt in download_options if opt.get("available")]
+    all_available_options = [opt for opt in download_options if opt.get("available")]
+
+    # Filter to keep only Landsat images
+    def is_landsat(option):
+        """Check if an option represents a Landsat image"""
+        product_name = option.get("productName", "")
+        product_code = option.get("productCode", "")
+
+        # Check for Landsat identifiers in product name or code
+        # Looking for "Landsat" or "Landsat Collection" patterns
+        text_to_check = f"{product_name} {product_code}".lower()
+
+        return "landsat" in text_to_check
+
+    available_options = [opt for opt in all_available_options if is_landsat(opt)]
 
     if not available_options:
-        raise DownloadOptionsError("No product available")
+        raise DownloadOptionsError("No Landsat products available")
 
     # Use the entityId of the first available product to group similar products
     entity_id = available_options[0]["entityId"]
@@ -352,12 +511,9 @@ def process_download_options(
     # Handle case where multiple products are found
     if len(product_list) > 1:
         if product_number is None:
-            product_names = "\n".join(
-                f" - {i} : {p['productName']}" for i, p in enumerate(product_list)
-            )
-            raise DownloadOptionsError(
-                f"Multiple products found, you need to choose one:\n{product_names}"
-            )
+            # Return None with count for external iteration
+            return None, len(product_list)
+
         if not (0 <= product_number < len(product_list)):
             product_names = "\n".join(
                 f" - {i} : {p['productName']}" for i, p in enumerate(product_list)
@@ -369,7 +525,10 @@ def process_download_options(
     else:
         selected_code = product_list[0]["productCode"]
 
-    return [opt for opt in available_options if opt["productCode"] == selected_code]
+    filtered_options = [
+        opt for opt in available_options if opt["productCode"] == selected_code
+    ]
+    return filtered_options, len(product_list)
 
 
 def download_scenes(
