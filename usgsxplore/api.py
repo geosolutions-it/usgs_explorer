@@ -325,26 +325,25 @@ class API:
 
         # If download_options is None, it means we have multiple products and need to iterate
         if download_options is None:
-            print(f"Found {total_products} products. Trying each one...")
+            logger.info(f"Found {total_products} products. Trying each one...")
 
             # Try each product number until we find one with available downloads
             for current_product_number in range(total_products):
-                print(f"Trying product number {current_product_number}...")
-
+                logger.info(f"Trying product number {current_product_number}...")
                 try:
                     download_options, _ = process_download_options(
                         initial_download_options, current_product_number
                     )
 
                     if not download_options:
-                        print(
+                        logger.info(
                             f"No download options for product {current_product_number}"
                         )
                         continue
 
-                    print(
-                        f"download options for product {current_product_number} = ",
-                        download_options,
+                    logger.debug(
+                        f"Download options for product {current_product_number}: "
+                        f"{download_options}"
                     )
 
                     download_list = [
@@ -354,30 +353,30 @@ class API:
                     filesizes = {
                         opt["entityId"]: opt["filesize"] for opt in download_options
                     }
-                    print("download list = ", download_list)
 
                     download_request = self.request(
                         "download-request", {"downloads": download_list, "label": label}
                     )
-                    print(
-                        f"download request for product {current_product_number} = ",
-                        download_request,
+                    logger.debug(
+                        f"Download request for product {current_product_number}: "
+                        f"{download_request}"
                     )
 
-                    # Check if there are available downloads
                     if download_request.get("availableDownloads"):
-                        print(
+                        logger.info(
                             f"Found available downloads for product {current_product_number}. Proceeding..."
                         )
                         break
                     else:
-                        print(
+                        logger.info(
                             f"No available downloads for product {current_product_number}. Trying next..."
                         )
                         continue
 
                 except err.DownloadOptionsError as e:
-                    print(f"Error with product {current_product_number}: {e}")
+                    logger.error(
+                        f"Error with product {current_product_number}: {e}"
+                    )
                     continue
             else:
                 # If we've tried all products and none have available downloads
@@ -390,7 +389,6 @@ class API:
                 for opt in download_options
             ]
             filesizes = {opt["entityId"]: opt["filesize"] for opt in download_options}
-            print("download list = ", download_list)
 
             download_request = self.request(
                 "download-request", {"downloads": download_list, "label": label}
@@ -469,16 +467,16 @@ class API:
             ]
             skipped_count = initial_count - len(entity_ids)
             if verbose:
-                print(f"[INFO] Skipped {skipped_count} already downloaded images")
+                logger.info(f"Skipped {skipped_count} already downloaded images")
 
         if not entity_ids:
             if verbose:
-                print("[INFO] All requested images are already downloaded.")
+                logger.info("All requested images are already downloaded.")
             return
 
         # STEP 2 : FETCHING URLS
         if verbose:
-            print(f"[INFO] Fetching download links for {len(entity_ids)} scenes...")
+            logger.info(f"Fetching download links for {len(entity_ids)} scenes...")
         label = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         if show_progress:
             iter = tqdm(
@@ -492,17 +490,17 @@ class API:
 
         # STEP 3 : DOWNLOADING SCENES
         if verbose:
-            print(f"[INFO] Downloading {len(urls)} files to {output_dir}")
+            logger.info(f"Downloading {len(urls)} files to {output_dir}")
         download_scenes(urls, output_dir, max_workers, show_progress)
 
         # STEP 4 : EXTRACTING SCENES
         if extract:
             if verbose:
-                print(f"[INFO] Extracting files in {output_dir}")
+                logger.info(f"Extracting files in {output_dir}")
             extract_files_in_place(output_dir, show_progress, max_workers=max_workers)
 
         if verbose:
-            print("[INFO] Download process completed.")
+            logger.info("Download process completed.")
 
     def download_calibration_report(
         self,
