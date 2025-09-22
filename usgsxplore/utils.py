@@ -620,7 +620,7 @@ def extract_files_in_place(
     gz_directory: str,
     show_progress: bool = True,
     remove_gz: bool = True,
-    patterns: list[str] = [".gz", ".tgz", ".tar.gz"],
+    patterns: list[str] = [".gz", ".tgz", ".tar.gz", ".tar"],
     max_workers: int = 4,
 ) -> None:
     """
