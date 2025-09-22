@@ -270,7 +270,7 @@ class API:
         )
 
         cloud_cover_filter = (
-            CloudCoverFilter(max=max_cloud_cover, include_unknown=False)
+            CloudCoverFilter(max_cc=max_cloud_cover, include_unknown=False)
             if max_cloud_cover
             else None
         )
