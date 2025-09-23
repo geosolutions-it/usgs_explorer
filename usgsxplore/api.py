@@ -13,19 +13,22 @@ import os
 import random
 import string
 import time
-from collections.abc import Generator
+import logging
 from urllib.parse import urljoin
 
 import requests
 from tqdm import tqdm
-
+from shapely.geometry import Point
 import usgsxplore.errors as err
-from usgsxplore.filter import SceneFilter
+from usgsxplore.filter import SceneFilter, SpatialFilterMbr, AcquisitionFilter, CloudCoverFilter
 from usgsxplore.utils import (
     download_scenes,
     extract_files_in_place,
     process_download_options,
+    parse_metadata
 )
+
+logger = logging.getLogger(__name__)
 
 API_URL = "https://m2m.cr.usgs.gov/api/api/json/stable/"
 
@@ -85,31 +88,29 @@ class API:
         for attempt in range(retries + 1):
             try:
                 if self.debug_mode:
-                    print(f"[DEBUG] Request attempt {attempt + 1}/{retries + 1}")
-                    print(f"[DEBUG] URL: {url}")
-                    print(f"[DEBUG] Params: {params}")
-                    print(f"[DEBUG] Timeout: {timeout}")
+                    logger.debug(f"Request attempt {attempt + 1}/{retries + 1}")
+                    logger.debug(f"URL: {url}")
+                    logger.debug(f"Params: {params}")
+                    logger.debug(f"Timeout: {timeout}")
 
                 response = self.session.get(url, data=data, timeout=timeout)
 
                 if self.debug_mode:
-                    print(f"[DEBUG] Response status code: {response.status_code}")
-                    print(f"[DEBUG] Response text: {response.text}")
+                    logger.debug(f"Response status code: {response.status_code}")
+                    logger.debug(f"Response text: {response.text}")
 
                 self.raise_api_error(response)
                 return response.json().get("data")
             except err.USGSRateLimitError:
                 if attempt < retries:
-                    if self.debug_mode:
-                        print("[DEBUG] Rate limit hit, retrying in 3s...")
-                    time.sleep(3)  # Attente avant de réessayer
+                    logger.warning("Rate limit hit, retrying in 3s...")
+                    time.sleep(3)
                 else:
                     raise
             except requests.Timeout:
                 if attempt < retries:
-                    if self.debug_mode:
-                        print("[DEBUG] Request timed out, retrying in 2s...")
-                    time.sleep(2)  # Attente avant de réessayer en cas de timeout
+                    logger.warning("Request timed out, retrying in 2s...")
+                    time.sleep(2)
                 else:
                     raise requests.Timeout("Request timed out after multiple attempts")
 
@@ -221,126 +222,73 @@ class API:
     def search(
         self,
         dataset: str,
-        location: tuple[float, float] | None = None,
-        bbox: tuple[float, float, float, float] | None = None,
-        max_cloud_cover: int | None = None,
-        date_interval: tuple[str, str] | None = None,
-        months: list[int] | None = None,
-        meta_filter: str | None = None,
-        max_results: int | None = None,
-    ) -> list[dict]:
-        """
-        Search for scenes, and return a list of all scenes found.
-        Works with multiple adv_scene_search to get all scenes
-
-        :param dataset: Alias dataset
-        :param location: (longitude, latitude) of the point of interest.
-        :param bbox: (xmin, ymin, xmax, ymax) of the bounding box.
-        :param max_cloud_cover: Max. cloud cover in percent (1-100).
-        :param date_interval: (start_date, end_date) of scene acquisition
-        :param months: Limit results to specific months (1-12).
-        :param meta_filter: String representation of metadata filter ex: camera=L
-        :param max_results: Max. number of results. Return all if not provided
-        :return: list of scene metadata
-        """
-        args = {
-            "bbox": bbox,
-            "max_cloud_cover": max_cloud_cover,
-            "months": months,
-            "meta_filter": meta_filter,
-            "location": location,
-            "date_interval": date_interval,
-        }
-        scene_filter = SceneFilter.from_args(**args)
-        scenes = []
-        for batch_scenes in self.batch_search(dataset, scene_filter, max_results):
-            scenes += batch_scenes
-        return scenes
-
-    def batch_search(
-        self,
-        dataset: str,
-        scene_filter: SceneFilter | None = None,
-        max_results: int | None = None,
-        metadata_type: str = "full",
-        use_tqdm: bool = True,
-        batch_size: int = 10000,
-    ) -> Generator[list[dict], None, None]:
-        """
-        Return a Generator with each element is a list of 10000 (batch_size) scenes information.
-        The scenes are filtered with the scene_filter given.
-
-        :param dataset: Alias dataset
-        :param scene_filter: Filter for the scene you want
-        :param max_results: max scenes wanted, if None return all scenes found
-        :param metadata_type: identifies which metadata to return (full|summary)
-        :param use_tqdm: if True display a progress bar of the search
-        :param batch_size: number of maxResults of each scene-search
-        :return: generator of scenes information batch
-        """
-        starting_number = 1
-        if use_tqdm:
-            total = max_results if max_results else None
-            p_bar = tqdm(desc="Import scenes metadata", total=total, unit="Scenes")
-
-        while True:
-            if max_results and starting_number + batch_size > max_results:
-                batch_size = max_results - starting_number + 1
-            scene_search = self.scene_search(
-                dataset, scene_filter, batch_size, starting_number, metadata_type
-            )
-            yield scene_search["results"]
-            starting_number = scene_search["nextRecord"]
-
-            if use_tqdm:
-                p_bar.n = starting_number - 1
-                p_bar.total = (
-                    max_results
-                    if max_results and max_results <= scene_search["totalHits"]
-                    else scene_search["totalHits"]
-                )
-                p_bar.refresh()
-
-            if (
-                max_results and scene_search["nextRecord"] > max_results
-            ) or starting_number == scene_search["totalHits"]:
-                break
-        if use_tqdm:
-            p_bar.n = p_bar.total
-            p_bar.close()
-
-    def scene_search(
-        self,
-        dataset: str,
-        scene_filter: SceneFilter | None = None,
+        longitude: float = None,
+        latitude: float = None,
+        bbox: tuple = None,
+        max_cloud_cover: int = None,
+        start_date: str = None,
+        end_date: str = None,
+        months: list = None,
         max_results: int = 100,
-        starting_number: int = 1,
-        metadata_type: str = "full",
-    ) -> dict:
+    ):
         """Search for scenes.
 
-        :param dataset: Case-insensitive dataset alias (e.g. landsat_tm_c1).
-        :param scene_filter: Filter for the scene you want
-        :param max_results: Max. number of results. Defaults to 100.
-        :param starting_number: starting number of the search. Default 1
-        :param metadata_type: identifies which metadata to return (full|summary)
-        :return: Result of the scene-search request.
-        """
-        # we compile the metadataFilter if it exist to format it for the API
-        if scene_filter and "metadataFilter" in scene_filter:
-            scene_filter["metadataFilter"].compile(self.dataset_filters(dataset))
+        Parameters
+        ----------
+        dataset : str
+            Dataset alias
+        longitude : float, optional
+            Point longitude
+        latitude : float, optional
+            Point latitude
+        bbox : tuple, optional
+            (xmin, ymin, xmax, ymax) bounding box
+        max_cloud_cover : int, optional
+            Max cloud cover percentage
+        start_date : str, optional
+            YYYY-MM-DD start date
+        end_date : str, optional
+            YYYY-MM-DD end date
+        months : list, optional
+            Months to include (1-12)
+        max_results : int, optional
+            Maximum results to return
 
-        r = self.request(
+        Returns
+        -------
+        list
+            List of matching scenes with metadata
+        """
+        spatial_filter = None
+        if longitude and latitude:
+            spatial_filter = SpatialFilterMbr(*Point(longitude, latitude).bounds)
+        elif bbox:
+            spatial_filter = SpatialFilterMbr(*bbox)
+
+        acquisition_filter = (
+            AcquisitionFilter(start_date, end_date) if start_date and end_date else None
+        )
+
+        cloud_cover_filter = (
+            CloudCoverFilter(max_cc=max_cloud_cover, include_unknown=False)
+            if max_cloud_cover
+            else None
+        )
+
+        scene_filter = SceneFilter(
+            acquisition_filter, spatial_filter, cloud_cover_filter, months=months
+        )
+
+        response = self.request(
             "scene-search",
             params={
                 "datasetName": dataset,
                 "sceneFilter": scene_filter,
                 "maxResults": max_results,
-                "metadataType": metadata_type,
-                "startingNumber": starting_number,
+                "metadataType": "full",
             },
         )
-        return r
+        return [parse_metadata(scene) for scene in response.get("results", [])]
 
     def get_download_links(
         self,
@@ -355,27 +303,102 @@ class API:
         :param dataset: Dataset name or alias.
         :param entity_ids: List of entity IDs to download.
         :param product_number: Index of the product to select if multiple are found.
-            If None and multiple products are found, an exception is raised.
+            If None and multiple products are found, will try all products sequentially.
         :yield: dict {entityId: str, url: str, filesize: int}.
 
         Raises:
-            DownloadOptionsError: If no available products are found, multiple options require a choice,
-                                or the given product_number is invalid.
+            DownloadOptionsError: If no available products are found or all products fail.
         """
-        download_options = self.request(
+        # Get initial download options to determine available products
+        initial_download_options = self.request(
             "download-options", {"datasetName": dataset, "entityIds": entity_ids}
         )
-        download_options = process_download_options(download_options, product_number)
+        if not initial_download_options:
+            logging.error("No download options available")
+            return []
 
-        download_list = [
-            {"entityId": opt["entityId"], "productId": opt["id"]}
-            for opt in download_options
-        ]
-        filesizes = {opt["entityId"]: opt["filesize"] for opt in download_options}
-        download_request = self.request(
-            "download-request", {"downloads": download_list, "label": label}
+
+        # Check if we need to iterate through products
+        download_options, total_products = process_download_options(
+            initial_download_options, product_number
         )
 
+        # If download_options is None, it means we have multiple products and need to iterate
+        if download_options is None:
+            logger.info(f"Found {total_products} products. Trying each one...")
+
+            # Try each product number until we find one with available downloads
+            for current_product_number in range(total_products):
+                logger.info(f"Trying product number {current_product_number}...")
+                try:
+                    download_options, _ = process_download_options(
+                        initial_download_options, current_product_number
+                    )
+
+                    if not download_options:
+                        logger.info(
+                            f"No download options for product {current_product_number}"
+                        )
+                        continue
+
+                    logger.debug(
+                        f"Download options for product {current_product_number}: "
+                        f"{download_options}"
+                    )
+
+                    download_list = [
+                        {"entityId": opt["entityId"], "productId": opt["id"]}
+                        for opt in download_options
+                    ]
+                    filesizes = {
+                        opt["entityId"]: opt["filesize"] for opt in download_options
+                    }
+
+                    download_request = self.request(
+                        "download-request", {"downloads": download_list, "label": label}
+                    )
+                    logger.debug(
+                        f"Download request for product {current_product_number}: "
+                        f"{download_request}"
+                    )
+
+                    if download_request.get("availableDownloads"):
+                        logger.info(
+                            f"Found available downloads for product {current_product_number}. Proceeding..."
+                        )
+                        break
+                    else:
+                        logger.info(
+                            f"No available downloads for product {current_product_number}. Trying next..."
+                        )
+                        continue
+
+                except err.DownloadOptionsError as e:
+                    logger.error(
+                        f"Error with product {current_product_number}: {e}"
+                    )
+                    continue
+            else:
+                # If we've tried all products and none have available downloads
+                raise err.DownloadOptionsError("No products have available downloads")
+        else:
+            # Single product case
+
+            download_list = [
+                {"entityId": opt["entityId"], "productId": opt["id"]}
+                for opt in download_options
+            ]
+            filesizes = {opt["entityId"]: opt["filesize"] for opt in download_options}
+
+            download_request = self.request(
+                "download-request", {"downloads": download_list, "label": label}
+            )
+
+            # Check if there are available downloads
+            if not download_request.get("availableDownloads"):
+                raise err.DownloadOptionsError("No available downloads found")
+
+        # At this point, we have a download_request with available downloads
         download_ids = []
         # first download all scenes in availableDownloads from the download-request
         for download in download_request["availableDownloads"]:
@@ -444,16 +467,16 @@ class API:
             ]
             skipped_count = initial_count - len(entity_ids)
             if verbose:
-                print(f"[INFO] Skipped {skipped_count} already downloaded images")
+                logger.info(f"Skipped {skipped_count} already downloaded images")
 
         if not entity_ids:
             if verbose:
-                print("[INFO] All requested images are already downloaded.")
+                logger.info("All requested images are already downloaded.")
             return
 
         # STEP 2 : FETCHING URLS
         if verbose:
-            print(f"[INFO] Fetching download links for {len(entity_ids)} scenes...")
+            logger.info(f"Fetching download links for {len(entity_ids)} scenes...")
         label = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         if show_progress:
             iter = tqdm(
@@ -467,17 +490,17 @@ class API:
 
         # STEP 3 : DOWNLOADING SCENES
         if verbose:
-            print(f"[INFO] Downloading {len(urls)} files to {output_dir}")
+            logger.info(f"Downloading {len(urls)} files to {output_dir}")
         download_scenes(urls, output_dir, max_workers, show_progress)
 
         # STEP 4 : EXTRACTING SCENES
         if extract:
             if verbose:
-                print(f"[INFO] Extracting files in {output_dir}")
+                logger.info(f"Extracting files in {output_dir}")
             extract_files_in_place(output_dir, show_progress, max_workers=max_workers)
 
         if verbose:
-            print("[INFO] Download process completed.")
+            logger.info("Download process completed.")
 
     def download_calibration_report(
         self,
